@@ -1,0 +1,219 @@
+const crypto = require('crypto');
+const URL_ = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
+const KEY = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+const CHATS = ['Весь класс', 'Староста', 'Физика'];
+
+async function db(...cmd) {
+  const r = await fetch(URL_, { method: 'POST', headers: { Authorization: 'Bearer ' + KEY }, body: JSON.stringify(cmd) });
+  const j = await r.json();
+  if (j.error) throw new Error(j.error);
+  return j.result;
+}
+const sign = s => crypto.createHmac('sha256', KEY).update(s).digest('hex');
+const hash = (p, salt) => crypto.scryptSync(p, salt, 32).toString('hex');
+const id = () => Date.now() + '-' + crypto.randomBytes(6).toString('hex');
+const str = (v, n) => String(v || '').trim().slice(0, n);
+
+module.exports = async (req, res) => {
+  const fail = (code, error) => res.status(code).json({ error });
+  try {
+    if (!URL_ || !KEY || !process.env.TEACHER_CODE || !process.env.STUDENTS) return fail(500, 'Сервер не настроен: нужны Redis, TEACHER_CODE и STUDENTS');
+    if (req.method === 'GET' && req.query.img) {
+      const d = await db('GET', 'img:' + str(req.query.img, 60));
+      if (!d) return fail(404, 'нет фото');
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      return res.end(Buffer.from(d.split(',')[1], 'base64'));
+    }
+    if (req.method === 'GET' && req.query.file) {
+      const raw = await db('GET', 'file:' + str(req.query.file, 60));
+      if (!raw) return fail(404, 'нет файла');
+      const f = JSON.parse(raw);
+      const safe = /^image\/(jpeg|png|gif|webp)$/.test(f.type);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Type', safe ? f.type : 'application/octet-stream');
+      res.setHeader('Content-Disposition', (safe ? 'inline' : 'attachment') + "; filename*=UTF-8''" + encodeURIComponent(f.name.toWellFormed()).replace(/['()*]/g, '_'));
+      return res.end(Buffer.from(f.data, 'base64'));
+    }
+    if (req.method !== 'POST') return fail(405, 'POST');
+    const b = req.body || {};
+
+    const getUser = async n => JSON.parse(await db('HGET', 'users', n.toLowerCase()) || 'null');
+    const saveUser = u => db('HSET', 'users', u.name.toLowerCase(), JSON.stringify(u));
+    const setPass = (u, p) => { u.salt = crypto.randomBytes(16).toString('hex'); u.hash = hash(p, u.salt); };
+    const session = u => {
+      const data = Buffer.from(u.name).toString('base64url');
+      return { name: u.name, role: u.role || 'student', token: data + '.' + sign(data + u.salt) };
+    };
+
+    // номерки: { "01А": "Имя Фамилия", ... } в переменной STUDENTS; латинские двойники букв приравниваются к русским
+    const norm = c => String(c || '').toUpperCase().replace(/\s+/g, '').replace(/[АВЕКМНОРСТХ]/g, x => 'ABEKMHOPCTX'['АВЕКМНОРСТХ'.indexOf(x)]);
+    const roster = new Map(Object.entries(JSON.parse(process.env.STUDENTS)).map(([c, n]) => [norm(c), n]));
+
+    if (b.a === 'login') {
+      const code = norm(b.code), pass = String(b.pass || ''), name = roster.get(code);
+      const ip = 'try:' + str(req.headers['x-forwarded-for'], 60).split(',')[0];
+      const tries = await db('INCR', ip);
+      if (tries === 1) await db('EXPIRE', ip, 600);
+      if (tries > 100) return fail(429, 'Слишком много попыток, подожди 10 минут');
+      if (!name) return fail(403, 'Такого номерка нет');
+      if (pass.length < 6) return fail(400, 'Пароль от 6 символов');
+      let u = await getUser(name);
+      // журнал входов: личные сообщения от «Входы», их получает только админ
+      const note = async text => {
+        const admin = roster.get(norm('000AD'));
+        if (!admin || name === admin) return;
+        await db('HSET', 'feed', id(), JSON.stringify({ type: 'msg', who: 'Входы', to: admin, log: true, text, at: Date.now() }));
+        await db('INCR', 'ver');
+      };
+      if (!u) {
+        const teacher = code === norm('000AD');
+        if (teacher && pass !== process.env.TEACHER_CODE) return fail(403, 'Для первого входа админа паролем нужен код учителя');
+        u = { name, ok: true, role: teacher ? 'teacher' : 'student' };
+        setPass(u, pass);
+        await db('HSETNX', 'users', name.toLowerCase(), JSON.stringify(u));
+        u = await getUser(name);
+      }
+      if (u.hash !== hash(pass, u.salt)) {
+        // не чаще одной записи за 10 минут на человека, чтобы журнал не заспамили
+        const n = await db('INCR', 'bad:' + name);
+        if (n === 1) { await db('EXPIRE', 'bad:' + name, 600); await note(name + ': неверный пароль'); }
+        return fail(401, 'Неверный пароль');
+      }
+      await note(name + ': вход');
+      return res.json(session(u));
+    }
+
+    const [data, sig] = String(b.token || '').split('.');
+    const user = data && await getUser(Buffer.from(data, 'base64url').toString());
+    if (!user || sig !== sign(data + user.salt)) return fail(401, 'Войди заново');
+    const me = user.name, boss = user.role === 'teacher';
+
+    if (b.a === 'passwd') {
+      if (hash(String(b.old || ''), user.salt) !== user.hash) return fail(403, 'Старый пароль неверный');
+      if (String(b.pass || '').length < 6) return fail(400, 'Пароль от 6 символов');
+      setPass(user, String(b.pass)); await saveUser(user);
+      return res.json(session(user));
+    }
+    if (['users', 'approve', 'remove', 'reset'].includes(b.a)) {
+      if (!boss) return fail(403, 'Только для учителя');
+      if (b.a === 'users') {
+        const reg = (await db('HVALS', 'users')).map(x => JSON.parse(x)), have = new Set(reg.map(u => u.name));
+        return res.json({ users: [
+          ...reg.map(u => ({ name: u.name, ok: true, role: u.role || 'student' })),
+          ...[...roster].filter(([c, n]) => c !== norm('000AD') && !have.has(n)).map(([, n]) => ({ name: n, ok: true, none: true }))
+        ] });
+      }
+      const u = await getUser(str(b.name, 30));
+      if (!u || u.role === 'teacher') return fail(400, 'Нельзя');
+      if (b.a === 'remove') { if (u.username) await db('HDEL', 'usernames', u.username); await db('HDEL', 'users', u.name.toLowerCase()); await db('INCR', 'ver'); }
+      else if (b.a === 'approve') { u.ok = true; await saveUser(u); }
+      else {
+        if (String(b.pass || '').length < 6) return fail(400, 'Пароль от 6 символов');
+        setPass(u, String(b.pass)); await saveUser(u);
+      }
+      return res.json({ ok: true });
+    }
+    if (b.a === 'delete') {
+      const key = str(b.id, 60), it = JSON.parse(await db('HGET', 'feed', key) || 'null');
+      if (!it) return fail(404, 'Уже удалено');
+      if (it.who !== me && !(it.log && it.to === me) && (it.to || !boss)) return fail(403, 'Можно удалять только своё');
+      await db('HDEL', 'feed', key);
+      if (it.img) await db('DEL', 'img:' + it.img);
+      if (it.file) {
+        const raw = await db('GET', 'file:' + it.file.id);
+        if (raw) await db('DECRBY', 'bytes', JSON.parse(raw).data.length);
+        await db('DEL', 'file:' + it.file.id);
+      }
+      await db('INCR', 'ver');
+      return res.json({ ok: true });
+    }
+
+    if (b.a === 'profile') {
+      const u = await getUser(str(b.name, 30));
+      if (!u) return fail(404, 'Профиля пока нет');
+      return res.json({ name: u.name, nick: u.nick || '', username: u.username || '', av: u.av || '', cover: u.cover || '', role: u.role || 'student' });
+    }
+    if (b.a === 'bio') { user.bio = str(b.bio, 200); await saveUser(user); return res.json({ ok: true }); }
+    // оценки видят только сам ученик и учитель
+    if (b.a === 'grade') {
+      if (!boss) return fail(403, 'Оценки ставит учитель');
+      const u = await getUser(str(b.name, 30)), it = JSON.parse(await db('HGET', 'feed', str(b.id, 60)) || 'null');
+      const mark = Number(b.mark);
+      if (!u || !it || it.type !== 'hw' || ![2, 3, 4, 5].includes(mark)) return fail(400, 'Оценка от 2 до 5');
+      await db('HSET', 'grades:' + u.name, str(b.id, 60), JSON.stringify({ mark, subject: it.subject, text: it.text }));
+      return res.json({ ok: true });
+    }
+    if (b.a === 'grades') {
+      const name = boss && b.name ? str(b.name, 30) : me;
+      const all = await db('HGETALL', 'grades:' + name), list = [];
+      for (let i = 0; i < all.length; i += 2) list.push({ ...JSON.parse(all[i + 1]), id: all[i] });
+      return res.json({ list, points: list.reduce((s, g) => s + g.mark * 10, 0) });
+    }
+    // ник, @юзернейм, аватарка и фон; настоящее имя из списка класса остаётся ключом аккаунта
+    if (b.a === 'setprofile') {
+      if (b.nick !== undefined) {
+        const nick = str(b.nick, 30).replace(/\s+/g, ' '), low = nick.toLowerCase();
+        const taken = [...roster.values()].concat('Atlas', 'Входы', 'Админ', (await db('HVALS', 'users')).map(x => JSON.parse(x)).filter(u => u.name !== me).map(u => u.nick || ''));
+        if (nick && nick !== me && (nick.length < 2 || taken.some(t => t.toLowerCase() === low))) return fail(409, 'Это имя занято или слишком короткое');
+        user.nick = nick === me ? '' : nick;
+      }
+      if (b.username !== undefined) {
+        const un = str(b.username, 21).replace(/^@/, '').toLowerCase();
+        if (!/^[a-z0-9_]{3,20}$/.test(un)) return fail(400, 'Юзернейм: 3–20 латинских букв, цифр или _');
+        if (un !== user.username) {
+          if (!await db('HSETNX', 'usernames', un, me)) return fail(409, 'Такой юзернейм занят');
+          if (user.username) await db('HDEL', 'usernames', user.username);
+          user.username = un;
+        }
+      }
+      for (const k of ['av', 'cover']) {
+        if (b[k] === undefined) continue;
+        const d = String(b[k]);
+        if (!/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(d) || d.length > 900000) return fail(400, 'Фото не подошло');
+        const key = id();
+        await db('SET', 'img:' + key, d);
+        if (user[k]) await db('DEL', 'img:' + user[k]);
+        user[k] = key;
+      }
+      await saveUser(user); await db('INCR', 'ver');
+      return res.json({ ok: true });
+    }
+    if (b.a === 'members') return res.json({ names: (await db('HVALS', 'users')).map(x => JSON.parse(x)).map(u => u.name) });
+    if (b.a === 'feed') {
+      const v = String(await db('GET', 'ver') || 0);
+      if (b.v === v) return res.json({ v });
+      const all = await db('HGETALL', 'feed'), items = [];
+      for (let i = 0; i < all.length; i += 2) items.push({ ...JSON.parse(all[i + 1]), id: all[i] });
+      const people = {};
+      (await db('HVALS', 'users')).map(x => JSON.parse(x)).forEach(u => { people[u.name] = { nick: u.nick || '', username: u.username || '', av: u.av || '', cover: u.cover || '' }; });
+      // личные сообщения получают только отправитель и адресат
+      return res.json({ v, people, items: items.filter(i => !i.to || i.who === me || i.to === me).sort((x, y) => x.at - y.at) });
+    }
+    const item = { type: b.a, who: me, at: Date.now(), text: str(b.text, 2000) };
+    if (b.a === 'msg' && b.to) {
+      const to = await getUser(str(b.to, 30));
+      if (!to || to.name === me) return fail(400, 'Некому писать');
+      item.to = to.name;
+    }
+    else if (b.a === 'msg') { if (!CHATS.includes(b.chat)) return fail(400, 'нет чата'); item.chat = b.chat; }
+    else if (b.a === 'hw') { if (!boss) return fail(403, 'ДЗ добавляет учитель'); item.subject = str(b.subject, 40); item.due = str(b.due, 40); }
+    else if (b.a !== 'post') return fail(400, 'неизвестно');
+    if (b.img) {
+      if (b.img.length > 900000 || !/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(b.img)) return fail(400, 'Фото не подходит');
+      item.img = id();
+      await db('SET', 'img:' + item.img, b.img);
+    }
+    if (b.file) {
+      const data = String(b.file.data || '');
+      if (data.length > 4000000 || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) return fail(400, 'Файл больше 3 МБ или повреждён');
+      if (await db('INCRBY', 'bytes', data.length) > 150e6) { await db('DECRBY', 'bytes', data.length); return fail(507, 'Место для файлов кончилось'); }
+      item.file = { id: id(), name: str(b.file.name, 120) || 'файл', type: str(b.file.type, 100) };
+      await db('SET', 'file:' + item.file.id, JSON.stringify({ name: item.file.name, type: item.file.type, data }));
+    }
+    if (!item.text && !item.img && !item.file) return fail(400, 'пусто');
+    await db('HSET', 'feed', id(), JSON.stringify(item));
+    await db('INCR', 'ver');
+    res.json({ ok: true });
+  } catch (e) { console.error(e); fail(500, 'Ошибка сервера'); }
+};
