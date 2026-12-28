@@ -1,1 +1,1 @@
-{"cleanUrls":true,"trailingSlash":false,"redirects":[{"source":"/app.js","destination":"/atli9.js","permanent":false},{"source":"/api/:old(atlas|atlas2|atlas3)","destination":"/api/atlas4","permanent":false}]}
+{"cleanUrls":true,"trailingSlash":false,"redirects":[{"source":"/app.js","destination":"/atli11.js","permanent":false},{"source":"/api/:old(atlas|atlas2|atlas3|atlas4)","destination":"/api/atlas5","permanent":false}]}
