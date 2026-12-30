@@ -144,10 +144,21 @@ module.exports = async (req, res) => {
       return res.json({ ok: true });
     }
     // реакции, комментарии, редактирование и репост
-    if (['react', 'comment', 'delcomment', 'edit', 'repost'].includes(b.a)) {
+    if (['vote', 'pin', 'report', 'react', 'comment', 'delcomment', 'edit', 'repost'].includes(b.a)) {
       const key = str(b.id, 60), it = JSON.parse(await db('HGET', 'feed', key) || 'null');
       if (!it || it.log || (it.to && it.who !== me && it.to !== me)) return fail(404, 'Записи нет');
-      if (b.a === 'react') {
+      if (b.a === 'vote') {
+        const n = Number(b.n), f = key + '|' + me;
+        if (!it.poll || !Number.isInteger(n) || !it.poll[n]) return fail(400, 'Нет такого варианта');
+        if (await db('HGET', 'vote', f) === String(n)) await db('HDEL', 'vote', f); else await db('HSET', 'vote', f, String(n));
+      } else if (b.a === 'pin') {
+        if (!boss || it.type !== 'post') return fail(403, 'Закрепляет только админ');
+        it.pin = !it.pin; await db('HSET', 'feed', key, JSON.stringify(it));
+      } else if (b.a === 'report') {
+        const admin = roster.get(norm('000AD'));
+        if (admin && await db('HSETNX', 'reported', key + '|' + me, '1')) await db('HSET', 'feed', id(), JSON.stringify({ type: 'msg', who: 'Входы', to: admin, log: true, at: Date.now(),
+          text: `🚩 ${me} жалуется на ${it.who} (${it.to ? 'личка' : it.chat || 'лента'}): «${String(it.text || 'фото, файл или запись').slice(0, 300)}»` }));
+      } else if (b.a === 'react') {
         if (!['👍', '❤️', '😂', '😮', '😢', '🔥'].includes(b.emoji)) return fail(400, 'Нет такой реакции');
         const f = key + '|' + me;
         if (await db('HGET', 'react', f) === b.emoji) await db('HDEL', 'react', f); else await db('HSET', 'react', f, b.emoji);
@@ -163,12 +174,12 @@ module.exports = async (req, res) => {
       } else if (b.a === 'edit') {
         const text = str(b.text, 2000);
         if (it.who !== me || !['post', 'hw'].includes(it.type)) return fail(403, 'Редактировать можно только своё');
-        if (!text && !it.img && !it.file) return fail(400, 'Пустой пост');
+        if (!text && !it.img && !it.file && !it.poll && !it.place) return fail(400, 'Пустой пост');
         it.text = text; it.edited = true;
         await db('HSET', 'feed', key, JSON.stringify(it));
       } else {
         if (it.type !== 'post') return fail(400, 'Репостить можно только посты');
-        const copy = { type: 'post', who: me, at: Date.now(), text: it.text, repost: it.repost || it.who };
+        const copy = { type: 'post', who: me, at: Date.now(), text: it.text, repost: it.repost || it.who, poll: it.poll, place: it.place };
         // копии фото и файла, чтобы репост не сломался после удаления оригинала
         if (it.img) { const d = await db('GET', 'img:' + it.img); if (d) { copy.img = id(); await db('SET', 'img:' + copy.img, d); } }
         if (it.file) {
@@ -189,7 +200,7 @@ module.exports = async (req, res) => {
       if (!it) return fail(404, 'Уже удалено');
       if (it.who !== me && !(it.log && it.to === me) && (it.to || !boss)) return fail(403, 'Можно удалять только своё');
       await db('HDEL', 'feed', key);
-      for (const h of ['react', 'com']) {
+      for (const h of ['react', 'com', 'vote']) {
         const all = await db('HGETALL', h);
         for (let n = 0; n < all.length; n += 2) if (all[n].startsWith(key + '|')) await db('HDEL', h, all[n]);
       }
@@ -263,12 +274,15 @@ module.exports = async (req, res) => {
       (await db('HVALS', 'users')).map(x => JSON.parse(x)).forEach(u => { people[u.name] = { nick: u.nick || '', username: u.username || '', av: u.av || '', cover: u.cover || '' }; });
       // личные сообщения получают только отправитель и адресат
       const map = Object.fromEntries(items.map(i => [i.id, i]));
-      for (const h of ['react', 'com']) {
+      items.forEach(i => { if (i.poll) i.votes = i.poll.map(() => 0); });
+      for (const h of ['react', 'com', 'vote']) {
         const all = await db('HGETALL', h);
         for (let n = 0; n < all.length; n += 2) {
           const [key, sub] = all[n].split('|'), it = map[key];
           if (!it) continue;
-          if (h === 'react') (it.reactions ||= {})[sub] = all[n + 1];
+          // голоса отдаём только числами: кто за что голосовал, не видно
+          if (h === 'vote') { if (it.votes) { it.votes[all[n + 1]]++; if (sub === me) it.my = Number(all[n + 1]); } }
+          else if (h === 'react') (it.reactions ||= {})[sub] = all[n + 1];
           else (it.comments ||= []).push({ id: sub, ...JSON.parse(all[n + 1]) });
         }
       }
@@ -283,7 +297,22 @@ module.exports = async (req, res) => {
     }
     else if (b.a === 'msg') { if (!CHATS.includes(b.chat)) return fail(400, 'нет чата'); item.chat = b.chat; }
     else if (b.a === 'hw') { if (!boss && user.role !== 'helper') return fail(403, 'ДЗ добавляет учитель или помощник'); item.subject = str(b.subject, 40); item.due = str(b.due, 40); }
+    else if (b.a === 'ev') {
+      if (!boss && user.role !== 'helper') return fail(403, 'События добавляет учитель или помощник');
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(b.date) || !item.text) return fail(400, 'Нужны название и дата');
+      item.date = b.date; item.time = str(b.time, 5);
+    }
     else if (b.a !== 'post') return fail(400, 'неизвестно');
+    if (b.poll) {
+      const opts = Array.isArray(b.poll) ? b.poll.map(o => str(o, 80)).filter(Boolean) : [];
+      if (!item.text || opts.length < 2 || opts.length > 6) return fail(400, 'Нужен вопрос и от 2 до 6 вариантов');
+      item.poll = opts;
+    }
+    if (b.place) {
+      const lat = Number(b.place.lat), lon = Number(b.place.lon);
+      if (!(Math.abs(lat) <= 85 && Math.abs(lon) <= 180)) return fail(400, 'Место не подошло');
+      item.place = { name: str(b.place.name, 120) || 'Место', lat, lon };
+    }
     if (b.img) {
       if (b.img.length > 900000 || !/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(b.img)) return fail(400, 'Фото не подходит');
       item.img = id();
@@ -296,7 +325,7 @@ module.exports = async (req, res) => {
       item.file = { id: id(), name: str(b.file.name, 120) || 'файл', type: str(b.file.type, 100) };
       await db('SET', 'file:' + item.file.id, JSON.stringify({ name: item.file.name, type: item.file.type, data }));
     }
-    if (!item.text && !item.img && !item.file) return fail(400, 'пусто');
+    if (!item.text && !item.img && !item.file && !item.poll && !item.place) return fail(400, 'пусто');
     await db('HSET', 'feed', id(), JSON.stringify(item));
     await db('INCR', 'ver');
     res.json({ ok: true });
